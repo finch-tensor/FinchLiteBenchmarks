@@ -28,6 +28,7 @@ pydata/sparse needs no adapter: its own creation functions return COO arrays.
 
 import contextlib
 import functools
+import math
 import os
 import sys
 
@@ -71,7 +72,7 @@ if LIBRARY == "finch":
         if not (isinstance(x, BufferizedNDArray) and x.ndim >= 1):
             return x
         arr = np.asarray(x.to_numpy())
-        rows = arr.reshape(-1, arr.shape[-1])
+        rows = arr.reshape(math.prod(arr.shape[:-1]), arr.shape[-1])  # (-1, 0) is ambiguous
         mask = rows != 0  # NaN != 0, so NaNs are stored
         ptr = np.concatenate(([0], np.cumsum(mask.sum(axis=1)))).astype(np.intp)
         idx = np.nonzero(mask)[1].astype(np.intp)
