@@ -3,11 +3,13 @@
 
     envs/finch/bin/python fusable.py
     envs/finch/bin/python fusable.py --latex     # each library's names, as LaTeX
+    envs/finch/bin/python fusable.py --api-version 2025.12
 
-The lists below cover the spec's functions that return arrays (Array API
-2024.12, as pass_rate.py tests: 165, of which linalg.matmul, matrix_transpose,
-tensordot and vecdot repeat top-level ones), read off each library's source.
-This prints them by spec category, after checking that they cover the spec.
+The lists below cover the spec's functions that return arrays (in Array API
+2024.12, which pass_rate.py tests, 165, of which linalg.matmul,
+matrix_transpose, tensordot and vecdot repeat top-level ones; 2025.12 adds
+isin), read off each library's source. This prints them by spec category, after
+checking that they cover the spec.
 
 finch   fusable: the function has a lazy implementation, which builds a program
         for finch's scheduler (finch.interface.lazy), the eager function hands
@@ -21,6 +23,7 @@ scorch  fusable: @scorch.compile fuses it, which takes a matmul and a chain of
         matmul; the rest are torch's, through scorch's module __getattr__.
 """
 
+import argparse
 import os
 import sys
 from collections import Counter
@@ -69,7 +72,7 @@ FINCH_NOT = {
     # No program.
     "asarray": "converts concrete data; builds no program",
     "arange linspace": "computed by NumPy, deferred as constants",
-    "from_dlpack nonzero unique_all unique_counts unique_inverse unique_values":
+    "from_dlpack isin nonzero unique_all unique_counts unique_inverse unique_values":
         "not implemented",
     "fft.fft fft.fftfreq fft.fftn fft.fftshift fft.hfft fft.ifft fft.ifftn "
     "fft.ifftshift fft.ihfft fft.irfft fft.irfftn fft.rfft fft.rfftfreq fft.rfftn":
@@ -91,12 +94,12 @@ SCORCH_CAVEATS = {
 }
 
 
-def spec():
+def spec(version):
     """{function: category} for the spec's functions that return arrays."""
     import inspect
 
     os.environ.setdefault("ARRAY_API_TESTS_MODULE", "numpy")
-    os.environ.setdefault("ARRAY_API_TESTS_VERSION", "2024.12")
+    os.environ["ARRAY_API_TESTS_VERSION"] = version
     sys.path.insert(0, str(ROOT / "array-api-tests"))
     from array_api_tests import stubs
 
@@ -120,21 +123,28 @@ def latex(listing):
 
 
 def main():
-    functions = spec()
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--latex", action="store_true", help="print each library's names as LaTeX")
+    p.add_argument("--api-version", default="2024.12", help="(default: %(default)s)")
+    args = p.parse_args()
+
+    functions = spec(args.api_version)
     finch, scorch = names(FINCH), names(SCORCH)
     finch_not = {name for names in FINCH_NOT for name in names.split()}
     for listing in (finch, scorch):
         for name, category in listing.items():
             assert functions.get(name) == category, (name, category)
-    assert not finch.keys() & finch_not and finch.keys() | finch_not == functions.keys(), \
-        sorted(functions.keys() ^ (finch.keys() | finch_not))
+    # FINCH_NOT may name functions of other versions of the spec.
+    assert not finch.keys() & finch_not and functions.keys() <= finch.keys() | finch_not, \
+        sorted(functions.keys() - finch.keys() - finch_not)
 
-    if "--latex" in sys.argv[1:]:
+    if args.latex:
         for name, listing in (("finch", FINCH), ("scorch", SCORCH)):
-            print(f"% {name}: {len(names(listing))} of {len(functions)} fusable\n"
-                  f"{latex(listing)}\n")
+            print(f"% {name}: {len(names(listing))} of {len(functions)} fusable "
+                  f"(Array API {args.api_version})\n{latex(listing)}\n")
         return
-    print(f"Array API {os.environ['ARRAY_API_TESTS_VERSION']} functions returning arrays\n")
+    print(f"Array API {args.api_version} functions returning arrays\n")
     print(f"{'category':16} {'finch':>6} {'scorch':>6} {'spec':>5}")
     total = Counter(functions.values())
     finch_n, scorch_n = Counter(finch.values()), Counter(scorch.values())
@@ -149,7 +159,8 @@ def main():
             print(f"  {function}: {caveat}")
     print("\nfinch, not fusable:")
     for names_, reason in FINCH_NOT.items():
-        print(f"  {reason}: {names_}")
+        if in_spec := [name for name in names_.split() if name in functions]:
+            print(f"  {reason}: {' '.join(in_spec)}")
 
 
 if __name__ == "__main__":
