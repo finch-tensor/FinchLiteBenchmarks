@@ -48,37 +48,37 @@ def _input_path(name, expected_hash, data_dir):
         )
         data_dir.mkdir(parents=True, exist_ok=True)
         temporary = path.with_suffix(".part")
-        print(f"Downloading original paper input: {url}", flush=True)
+        print(f"Downloading original artifact input: {url}", flush=True)
         try:
             with urlopen(url, timeout=120) as source, temporary.open("wb") as output:
                 while chunk := source.read(1024 * 1024):
                     output.write(chunk)
             if _git_blob_hash(temporary) != expected_hash:
-                raise ValueError(f"Downloaded paper input failed its hash check: {name}")
+                raise ValueError(f"Downloaded artifact input failed its hash check: {name}")
             temporary.replace(path)
         finally:
             temporary.unlink(missing_ok=True)
     if _git_blob_hash(path) != expected_hash:
-        raise ValueError(f"Cached paper input failed its hash check: {path}")
+        raise ValueError(f"Cached artifact input failed its hash check: {path}")
     return path
 
 
 def validate_inputs(a, b, shared_columns=SHARED_COLUMNS):
-    """Check the paper's shape, degrees, cardinalities, and support overlap."""
+    """Check the artifact's shape, degrees, cardinalities, and support overlap."""
     supports = []
     for name, matrix in (("A", a), ("B", b)):
         counts = np.diff(matrix.indptr)
         if matrix.shape != (ROWS, COLS) or matrix.nnz != ACTIVE_COLUMNS * NONZEROS_PER_COLUMN:
-            raise ValueError(f"Paper input {name} has an unexpected shape or nonzero count")
+            raise ValueError(f"Artifact input {name} has an unexpected shape or nonzero count")
         if not matrix.has_canonical_format or not np.all((counts == 0) | (counts == NONZEROS_PER_COLUMN)):
-            raise ValueError(f"Paper input {name} does not have 16 distinct entries per active column")
+            raise ValueError(f"Artifact input {name} does not have 16 distinct entries per active column")
         support = np.flatnonzero(counts)
         if support.size != ACTIVE_COLUMNS:
-            raise ValueError(f"Paper input {name} does not have {ACTIVE_COLUMNS} active columns")
+            raise ValueError(f"Artifact input {name} does not have {ACTIVE_COLUMNS} active columns")
         supports.append(support)
     shared = np.intersect1d(*supports, assume_unique=True)
     if shared.size != shared_columns:
-        raise ValueError(f"Paper inputs do not share exactly {shared_columns} active columns")
+        raise ValueError(f"Artifact inputs do not share exactly {shared_columns} active columns")
 
 
 def load_inputs(data_dir=DATA_DIR):
@@ -165,11 +165,12 @@ def make_problem(shared_columns, seed=SEED):
 
 
 def benchmark_problem(shared_columns, seed=SEED):
-    """The SpGEMM inputs every runner benchmarks: make_problem's paper construction
-    by default, or make_striped_problem's when SPGEMM_INPUTS=striped."""
-    kind = os.environ.get("SPGEMM_INPUTS", "paper")
+    """The SpGEMM inputs every runner benchmarks: make_striped_problem's by default
+    (the inputs behind the published results), or make_problem's construction
+    from the Birdseed artifact when SPGEMM_INPUTS=artifact."""
+    kind = os.environ.get("SPGEMM_INPUTS", "striped")
     if kind == "striped":
         return make_striped_problem(shared_columns, seed)
-    if kind != "paper":
-        raise ValueError(f"SPGEMM_INPUTS must be paper or striped, not {kind!r}")
+    if kind != "artifact":
+        raise ValueError(f"SPGEMM_INPUTS must be striped or artifact, not {kind!r}")
     return make_problem(shared_columns, seed)
