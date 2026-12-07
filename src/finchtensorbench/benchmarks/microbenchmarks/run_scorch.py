@@ -10,7 +10,7 @@ import torch
 
 import scorch
 
-from finchtensorbench.benchmarks.microbenchmarks.util import feature_matrix, paper_spgemm
+from finchtensorbench.benchmarks.microbenchmarks.util import feature_matrix, isolated_runs, paper_spgemm
 
 ROWS = 5000
 COLS = 5000
@@ -20,6 +20,9 @@ SDDMM_DENSITIES = (0.001, 0.003, 0.01, 0.03, 0.1)  # >= 400K mask nonzeros, well
 CHAIN_AB_DENSITY = 0.01  # A and B in A @ B @ C
 CHAIN_DENSITIES = (0.000001, 0.00001, 0.0001, 0.001, 0.01)  # C
 SEED = 42
+
+SHARED_K = (1, 4, 16, 64, 256, 1024, 4096, 16384, 65536)  # SpGEMM: shared active k indices
+DTYPE = torch.float32  # Scorch's code generator has no float64 sparse outputs
 
 
 def random_csr(shape, density, seed):
@@ -63,12 +66,6 @@ def sddmm_inputs(k, mask, seed, dtype):
     )
 
 
-def sddmm_cases(dtype):
-    results = []
-    for density in SDDMM_DENSITIES:
-        mask = random_csr((SDDMM_ROWS, SDDMM_COLS), density, SEED + 2)
-        results.append((sddmm_inputs(128, mask, SEED, dtype), mask.nnz / (SDDMM_ROWS * SDDMM_COLS)))
-    return results
 
 
 ######################### Chain Matmul ##########################
@@ -80,15 +77,6 @@ def matmul(a, b, c):
     return scorch.matmul(scorch.matmul(a, b), c)
 
 
-def chain_cases(dtype):
-    results = []
-    shape = (ROWS, COLS)
-    a = to_scorch_csr(random_csr(shape, CHAIN_AB_DENSITY, SEED), "A", dtype)
-    b = to_scorch_csr(random_csr(shape, CHAIN_AB_DENSITY, SEED + 1), "B", dtype)
-    for density in CHAIN_DENSITIES:
-        c = random_csr(shape, density, SEED + 2)
-        results.append(((a, b, to_scorch_csr(c, "C", dtype)), c.nnz / (ROWS * COLS)))
-    return results
 
 
 ######################### Gustavson / Outer Product ##########################
@@ -98,14 +86,6 @@ def spgemm(a, b):
     # ("ik,kj->ij") on these CSR inputs fails to compile in float64 and segfaults
     # in float32.
     return scorch.matmul(a, b)
-
-
-def spgemm_cases(dtype):
-    results = []
-    for shared in (1, 4, 16, 64, 256, 1024, 4096, 16384, 65536):
-        a, b = paper_spgemm.benchmark_problem(shared)
-        results.append(((to_scorch_csr(a, "A", dtype), to_scorch_csr(b, "B", dtype)), shared))
-    return results
 
 
 ######################### Matrix Features ##########################
@@ -139,60 +119,87 @@ def matrix_features(a, ones, count):
     return tuple(outputs)
 
 
-def matrix_feature_cases(dtype):
+######################### Main ##########################
+
+def case_specs():
+    """Every case as (name, parameter), in run order. Cheap: build_case makes the inputs."""
+    return ([("sddmm", density) for density in SDDMM_DENSITIES]
+            + [("chain", density) for density in CHAIN_DENSITIES]
+            + [("spgemm", shared) for shared in SHARED_K]
+            + [(f"features_{count}", count)
+               for count in range(1, len(feature_matrix.POWERS) + 1)])
+
+
+def build_case(name, parameter, dtype=DTYPE):
+    """One case's (function, inputs, reported parameter): SDDMM and the chain report
+    the actual density of their sparse input, SpGEMM its shared k, the row norms the
+    matrix density."""
+    if name == "sddmm":
+        mask = random_csr((SDDMM_ROWS, SDDMM_COLS), parameter, SEED + 2)
+        return sddmm, sddmm_inputs(128, mask, SEED, dtype), mask.nnz / (SDDMM_ROWS * SDDMM_COLS)
+    if name == "chain":
+        shape = (ROWS, COLS)
+        a = to_scorch_csr(random_csr(shape, CHAIN_AB_DENSITY, SEED), "A", dtype)
+        b = to_scorch_csr(random_csr(shape, CHAIN_AB_DENSITY, SEED + 1), "B", dtype)
+        c = random_csr(shape, parameter, SEED + 2)
+        return matmul, (a, b, to_scorch_csr(c, "C", dtype)), c.nnz / (ROWS * COLS)
+    if name == "spgemm":
+        a, b = paper_spgemm.benchmark_problem(parameter)
+        return spgemm, (to_scorch_csr(a, "A", dtype), to_scorch_csr(b, "B", dtype)), parameter
     matrix = feature_matrix.make_matrix()
     a = to_scorch_csr(matrix, "A", dtype)
     ones = to_scorch_dense(np.ones(matrix.shape[1]), "x", dtype)
-    return [(f"features_{count}", (a, ones, count))
-            for count in range(1, len(feature_matrix.POWERS) + 1)]
+    return matrix_features, (a, ones, parameter), feature_matrix.DENSITY
 
 
-######################### Main ##########################
+def cases(dtype=DTYPE):
+    """Every case with its inputs built, as (name, function, inputs, parameter)."""
+    return [(name, *build_case(name, parameter, dtype)) for name, parameter in case_specs()]
 
-def cases(dtype):
-    benchmarks = {
-        "sddmm": (sddmm, sddmm_cases),
-        "chain": (matmul, chain_cases),
-    }
-    results = []
-    for name, (function, make_cases) in benchmarks.items():
-        for inputs, density in make_cases(dtype):
-            results.append((name, function, inputs, density))
-    for inputs, shared_k in spgemm_cases(dtype):
-        results.append(("spgemm", spgemm, inputs, shared_k))
-    for name, inputs in matrix_feature_cases(dtype):
-        results.append((name, matrix_features, inputs, feature_matrix.DENSITY))
-    return results
+
+HEADER = ("benchmark", "density", "active_k", "repeat", "seconds")
+
+
+def measure(name, function, inputs, parameter, writer, output):
+    is_spgemm = name == "spgemm"
+    density = "" if is_spgemm else parameter
+    active_k = parameter if is_spgemm else ""
+    label = f"active_k={active_k}" if is_spgemm else f"density={density:.6g}"
+    print(f"Warming {name}: {label}", flush=True)
+    function(*inputs)
+    samples = []
+    for trial in range(5):
+        gc.collect()
+        start = time.perf_counter()
+        result = function(*inputs)
+        seconds = time.perf_counter() - start
+        del result
+        writer.writerow((name, density, active_k, trial, seconds))
+        output.flush()
+        samples.append(seconds)
+    median = float(np.median(samples))
+    print(f"{name}: {label}, median={median:.6g}s", flush=True)
 
 
 def run(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=Path("graph/scripts/scorch_result.csv"))
+    isolated_runs.add_arguments(parser)
     args = parser.parse_args(argv)
+    specs = case_specs()
+    if args.case is None and not args.in_process:
+        isolated_runs.run_cases(Path(__file__).resolve(), HEADER, args.output, len(specs))
+        print(f"Saved {args.output}")
+        return
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("w", newline="") as output:
         writer = csv.writer(output)
-        writer.writerow(("benchmark", "density", "active_k", "repeat", "seconds"))
-        for name, function, inputs, parameter in cases(torch.float32):
-            is_spgemm = name == "spgemm"
-            density = "" if is_spgemm else parameter
-            active_k = parameter if is_spgemm else ""
-            label = f"active_k={active_k}" if is_spgemm else f"density={density:.6g}"
-            print(f"Warming {name}: {label}", flush=True)
-            function(*inputs)
-            samples = []
-            for trial in range(5):
-                gc.collect()
-                start = time.perf_counter()
-                result = function(*inputs)
-                seconds = time.perf_counter() - start
-                del result
-                writer.writerow((name, density, active_k, trial, seconds))
-                output.flush()
-                samples.append(seconds)
-            median = float(np.median(samples))
-            print(f"{name}: {label}, median={median:.6g}s", flush=True)
-    print(f"Saved {args.output}")
+        if args.case is None:
+            writer.writerow(HEADER)
+        for name, parameter in (specs if args.case is None else [specs[args.case]]):
+            measure(name, *build_case(name, parameter), writer, output)
+    if args.case is None:
+        print(f"Saved {args.output}")
 
 
 if __name__ == "__main__":
