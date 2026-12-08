@@ -14,7 +14,7 @@ from finch.autoschedule.tensor_stats import DCStatsFactory, LPStatsFactory
 from finch.autoschedule.tensor_stats.memo_stats import MemoStatsFactory
 from finch.tensor.scalar import ConstantScalar
 
-from finchtensorbench.benchmarks.microbenchmarks.util import feature_matrix, paper_spgemm
+from finchtensorbench.benchmarks.microbenchmarks.util import feature_matrix, isolated_runs, paper_spgemm
 from finchtensorbench.benchmarks.microbenchmarks.util.scheduler_trace import (
     capture_scheduler,
     configured_scheduler,
@@ -30,6 +30,8 @@ SDDMM_DENSITIES = (0.001, 0.003, 0.01, 0.03, 0.1)  # >= 400K mask nonzeros, well
 CHAIN_AB_DENSITY = 0.01  # A and B in A @ B @ C
 CHAIN_DENSITIES = (0.000001, 0.00001, 0.0001, 0.001, 0.01)  # C
 SEED = 42
+
+SHARED_K = (1, 4, 16, 64, 256, 1024, 4096, 16384, 65536)  # SpGEMM: shared active k indices
 # Every input is float32, the precision Scorch runs in (its code generator has no
 # float64 sparse outputs), so all four systems compute at the same precision.
 DTYPE = np.float32
@@ -87,13 +89,6 @@ def sddmm_inputs(k: int, c_scipy: sps.csr_array, seed: int):
         ft.asarray(c_scipy),
     )
 
-def sddmm_cases():
-    results = []
-    for density in SDDMM_DENSITIES:
-        mask = random_csr((SDDMM_ROWS, SDDMM_COLS), density, SEED + 2)
-        b, c, mask_finch = sddmm_inputs(128, mask, SEED)
-        results.append(((mask_finch, b, c), mask.nnz / (SDDMM_ROWS * SDDMM_COLS)))
-    return results
 
 
 ######################### Chain Matmul ##########################
@@ -101,29 +96,12 @@ def sddmm_cases():
 def matmul(a, b, c):
     return ft.compute(ft.defer(a) @ ft.defer(b) @ ft.defer(c))
 
-def chain_cases():
-    results = []
-    shape = (ROWS, COLS)
-    a = ft.asarray(random_csr(shape, CHAIN_AB_DENSITY, SEED))
-    b = ft.asarray(random_csr(shape, CHAIN_AB_DENSITY, SEED + 1))
-    for density in CHAIN_DENSITIES:
-        c = random_csr(shape, density, SEED + 2)
-        results.append(((a, b, ft.asarray(c)), c.nnz / (ROWS * COLS)))
-    return results
 
 
 ######################### Gustavson / Outer Product ##########################
 
 def spgemm(a, b):
     return ft.compute(ft.defer(a) @ ft.defer(b))
-
-
-def spgemm_cases():
-    results = []
-    for shared in (1, 4, 16, 64, 256, 1024, 4096, 16384, 65536):
-        a, b = paper_spgemm.benchmark_problem(shared)
-        results.append(((ft.asarray(a.astype(DTYPE)), ft.asarray(b.astype(DTYPE))), shared))
-    return results
 
 
 ######################### Matrix Features ##########################
@@ -137,15 +115,6 @@ def matrix_features(a, count):
         total = ft.sum(powered, axis=1)
         outputs.append(total if p == 1 else total ** ConstantScalar(FEATURES_DTYPE(1.0 / p)))
     return ft.compute(tuple(outputs))
-
-
-def matrix_feature_cases():
-    matrix = feature_matrix.make_matrix().astype(FEATURES_DTYPE)
-    matrix.indices = matrix.indices.astype(np.intp)
-    matrix.indptr = matrix.indptr.astype(np.intp)
-    a = ft.asarray(matrix)
-    return [(f"features_{count}", (a, count))
-            for count in range(1, len(feature_matrix.POWERS) + 1)]
 
 
 ######################### Main ##########################
@@ -187,21 +156,66 @@ def warm_case(name, function, inputs, parameter, *, capture=False):
     return scheduler, trace, label
 
 
+def case_specs():
+    """Every case as (name, parameter), in run order. Cheap: build_case makes the inputs."""
+    return ([("sddmm", density) for density in SDDMM_DENSITIES]
+            + [("chain", density) for density in CHAIN_DENSITIES]
+            + [(name, shared) for shared in SHARED_K for name in ("gustavson", "outer")]
+            + [(f"features_{count}", count)
+               for count in range(1, len(feature_matrix.POWERS) + 1)])
+
+
+def build_case(name, parameter):
+    """One case's (function, inputs, reported parameter): SDDMM and the chain report
+    the actual density of their sparse input, SpGEMM its shared k, the row norms the
+    matrix density."""
+    if name == "sddmm":
+        mask = random_csr((SDDMM_ROWS, SDDMM_COLS), parameter, SEED + 2)
+        b, c, mask_finch = sddmm_inputs(128, mask, SEED)
+        return sddmm, (mask_finch, b, c), mask.nnz / (SDDMM_ROWS * SDDMM_COLS)
+    if name == "chain":
+        shape = (ROWS, COLS)
+        a = ft.asarray(random_csr(shape, CHAIN_AB_DENSITY, SEED))
+        b = ft.asarray(random_csr(shape, CHAIN_AB_DENSITY, SEED + 1))
+        c = random_csr(shape, parameter, SEED + 2)
+        return matmul, (a, b, ft.asarray(c)), c.nnz / (ROWS * COLS)
+    if name in ("gustavson", "outer"):
+        a, b = paper_spgemm.benchmark_problem(parameter)
+        return spgemm, (ft.asarray(a.astype(DTYPE)), ft.asarray(b.astype(DTYPE))), parameter
+    matrix = feature_matrix.make_matrix().astype(FEATURES_DTYPE)
+    matrix.indices = matrix.indices.astype(np.intp)
+    matrix.indptr = matrix.indptr.astype(np.intp)
+    return matrix_features, (ft.asarray(matrix), parameter), feature_matrix.DENSITY
+
+
 def cases():
-    benchmarks = {
-        "sddmm": (sddmm, sddmm_cases),
-        "chain": (matmul, chain_cases),
-    }
-    results = []
-    for name, (function, make_cases) in benchmarks.items():
-        for inputs, density in make_cases():
-            results.append((name, function, inputs, density))
-    for inputs, shared_k in spgemm_cases():
-        for name in ("gustavson", "outer"):
-            results.append((name, spgemm, inputs, shared_k))
-    for name, inputs in matrix_feature_cases():
-        results.append((name, matrix_features, inputs, feature_matrix.DENSITY))
-    return results
+    """Every case with its inputs built, as (name, function, inputs, parameter)."""
+    return [(name, *build_case(name, parameter)) for name, parameter in case_specs()]
+
+
+HEADER = ("benchmark", "density", "active_k", "repeat", "seconds", "implementation", "workspaces")
+
+
+def measure(name, function, inputs, parameter, writer, output):
+    is_spgemm = name in ("gustavson", "outer")
+    density = "" if is_spgemm else parameter
+    active_k = parameter if is_spgemm else ""
+    samples = []
+    scheduler, _, label = warm_case(name, function, inputs, parameter)
+    workspace_mode = ("enabled" if name == "gustavson" else "disabled") if is_spgemm else ""
+    implementation = f"Workspace {workspace_mode}" if is_spgemm else ""
+    with ft.with_default_scheduler(scheduler):
+        for trial in range(5):
+            gc.collect()
+            start = time.perf_counter()
+            result = function(*inputs)
+            seconds = time.perf_counter() - start
+            del result
+            writer.writerow((name, density, active_k, trial, seconds, implementation, workspace_mode))
+            output.flush()
+            samples.append(seconds)
+    median = float(np.median(samples))
+    print(f"{name}: {label}, median={median:.6g}s", flush=True)
 
 
 def run(argv=None):
@@ -209,36 +223,28 @@ def run(argv=None):
     parser.add_argument("--output", type=Path, default=Path("graph/scripts/finch_result.csv"))
     parser.add_argument("--stats", choices=sorted(STATS), default="lp",
                         help="statistics the planner estimates sizes with (default: lp)")
+    isolated_runs.add_arguments(parser)
     args = parser.parse_args(argv)
     global PRESET
     PRESET = with_stats(COMPILE_JULIA_GALLEY, args.stats)
-    print(f"Planning with {args.stats} statistics", flush=True)
+    specs = case_specs()
+    if args.case is None:
+        print(f"Planning with {args.stats} statistics", flush=True)
+        if not args.in_process:
+            isolated_runs.run_cases(Path(__file__).resolve(), HEADER, args.output,
+                                    len(specs), ["--stats", args.stats])
+            print(f"Saved {args.output}")
+            return
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("w", newline="", encoding="utf-8") as output:
         writer = csv.writer(output)
-        writer.writerow(("benchmark", "density", "active_k", "repeat", "seconds", "implementation", "workspaces"))
-        output.flush()
-        for name, function, inputs, parameter in cases():
-            is_spgemm = name in ("gustavson", "outer")
-            density = "" if is_spgemm else parameter
-            active_k = parameter if is_spgemm else ""
-            samples = []
-            scheduler, _, label = warm_case(name, function, inputs, parameter)
-            workspace_mode = ("enabled" if name == "gustavson" else "disabled") if is_spgemm else ""
-            implementation = f"Workspace {workspace_mode}" if is_spgemm else ""
-            with ft.with_default_scheduler(scheduler):
-                for trial in range(5):
-                    gc.collect()
-                    start = time.perf_counter()
-                    result = function(*inputs)
-                    seconds = time.perf_counter() - start
-                    del result
-                    writer.writerow((name, density, active_k, trial, seconds, implementation, workspace_mode))
-                    output.flush()
-                    samples.append(seconds)
-            median = float(np.median(samples))
-            print(f"{name}: {label}, median={median:.6g}s", flush=True)
-    print(f"Saved {args.output}")
+        if args.case is None:
+            writer.writerow(HEADER)
+            output.flush()
+        for name, parameter in (specs if args.case is None else [specs[args.case]]):
+            measure(name, *build_case(name, parameter), writer, output)
+    if args.case is None:
+        print(f"Saved {args.output}")
 
 
 if __name__ == "__main__":

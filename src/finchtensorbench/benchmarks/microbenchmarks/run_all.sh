@@ -5,7 +5,11 @@
 #   src/finchtensorbench/benchmarks/microbenchmarks/run_all.sh finch galley        # only the named backends
 #   THREADS=4 src/finchtensorbench/benchmarks/microbenchmarks/run_all.sh           # change the thread count (default 1)
 #
-# Each runner overwrites its CSV in graph/scripts/.
+# Each runner overwrites its CSV in graph/scripts/. Every case is timed in its own
+# process, so no measurement depends on the cases before it (util/isolated_runs.py;
+# SparseAuto runs each case in its own taco-test process). Pass --in-process to a
+# runner to run its cases in one process instead.
+# SpGEMM uses striped inputs; SPGEMM_INPUTS=artifact selects the Birdseed artifact's.
 # A failing backend does not stop the others; the script exits non-zero at the end.
 set -uo pipefail
 
