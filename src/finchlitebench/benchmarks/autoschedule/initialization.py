@@ -42,7 +42,6 @@ LOOP_ORDERERS = {
     "dfs": DFSLoopOrderer,
 }
 
-# Use Julia for sparse statistics, with dense intermediate/output storage.
 default_schedulers.NON_RECURSIVE_SCHEDULER = LogicNormalizer(
     LogicExecutor(
         DefaultLogicFactorizer(
@@ -86,8 +85,9 @@ class _PlanningOnlyLoader(MockLogicLoader):
     """Return after loop ordering instead of evaluating the query."""
 
     def lower(self, *args):
-        _, bindings, indexes, program = super().lower(*args)
-        return _NoOpLibrary(), bindings, indexes, program
+        # Swap in the no-op library; the rest differs between Finch versions.
+        _, *rest = super().lower(*args)
+        return (_NoOpLibrary(), *rest)
 
 
 def _orders(node, loop_order):
@@ -200,7 +200,11 @@ def run_benchmark(spec):
                 for sample in range(1 - warmups, runs + 1):
                     times.update(logic=0.0, loop=0.0)
                     started = time.perf_counter()
-                    fl.compute(spec.query(*inputs), ctx=context)
+                    try:
+                        fl.compute(spec.query(*inputs), ctx=context)
+                    except Exception as error:  # e.g. Julia out of memory
+                        print(f"  {case.name} failed: {error!r:.200}", flush=True)
+                        break
                     pipeline_s = time.perf_counter() - started
                     if sample < 1:
                         continue

@@ -69,7 +69,6 @@ def make_spec(
     lite=False,
     **overrides,
 ):
-    """Build a BenchmarkSpec; end_to_end_cases defaults to every case."""
     if end_to_end_cases is None:
         end_to_end_cases = tuple(case.name for case in cases)
     settings = dict(_LITE_RUN) if lite else {}
@@ -85,14 +84,14 @@ def make_spec(
 
 
 def load_benchmark(name: str) -> BenchmarkSpec:
-    """Find ``name`` among every ``SPEC`` under ``queries/`` and ``queries_lite/``."""
     benchmarks = {}
     for package_name in (f"{__package__}.queries", f"{__package__}.queries_lite"):
         package = importlib.import_module(package_name)
         for info in pkgutil.walk_packages(package.__path__, f"{package_name}."):
-            spec = getattr(importlib.import_module(info.name), "SPEC", None)
-            if isinstance(spec, BenchmarkSpec):
-                benchmarks[spec.name] = spec
+            module = importlib.import_module(info.name)
+            for spec in [getattr(module, "SPEC", None), *getattr(module, "SPECS", ())]:
+                if isinstance(spec, BenchmarkSpec):
+                    benchmarks[spec.name] = spec
     if name not in benchmarks:
         raise ValueError(f"unknown benchmark {name!r}; known: {sorted(benchmarks)}")
     return benchmarks[name]

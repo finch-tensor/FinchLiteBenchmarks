@@ -15,24 +15,38 @@ def density(case):
     return DENSITIES.get(case.pattern) if case.density is None else case.density
 
 
+def _compressed(shape, counts, indices, values):
+    """Finch tensor with dense outer dimensions and a compressed last dimension."""
+    ptr = np.concatenate(([0], np.cumsum(counts))).astype(np.int64)
+    level = fl.SparseListLevel(
+        fl.ElementLevel(
+            fl.element(0.0, element_type=fl.float64, position_type=fl.int64),
+            fl.NumpyBuffer(np.asarray(values, dtype=np.float64)),
+        ),
+        np.int64(shape[-1]),
+        ptr=fl.NumpyBuffer(ptr),
+        idx=fl.NumpyBuffer(np.ascontiguousarray(indices, dtype=np.int64)),
+    )
+    for size in reversed(shape[:-1]):
+        level = fl.DenseLevel(level, np.int64(size))
+    return fl.FiberTensor(level)
+
+
 def _sparse_tensor(array):
     """Compress a numpy array into a sparse Finch tensor."""
     nonzero = array != 0
     counts = np.count_nonzero(nonzero, axis=-1).reshape(-1)
-    ptr = np.concatenate((np.array([0], dtype=np.int64), np.cumsum(counts)))
-    indices = np.ascontiguousarray(np.nonzero(nonzero)[-1], dtype=np.int64)
-    level = fl.SparseListLevel(
-        fl.ElementLevel(
-            fl.element(0.0, element_type=fl.float64, position_type=fl.int64),
-            fl.NumpyBuffer(array[nonzero]),
-        ),
-        np.int64(array.shape[-1]),
-        ptr=fl.NumpyBuffer(ptr),
-        idx=fl.NumpyBuffer(indices),
-    )
-    for size in reversed(array.shape[:-1]):
-        level = fl.DenseLevel(level, np.int64(size))
-    return fl.FiberTensor(level)
+    return _compressed(array.shape, counts, np.nonzero(nonzero)[-1], array[nonzero])
+
+
+def sparse_from_coords(shape, *coords):
+    """Sparse 0/1 Finch vector or matrix with ones at the given coordinates."""
+    coords = [np.asarray(c, dtype=np.int64) for c in coords]
+    order = np.lexsort(coords[::-1])
+    coords = [c[order] for c in coords]
+    rows = coords[0] if len(shape) == 2 else np.zeros(len(order), dtype=np.int64)
+    counts = np.bincount(rows, minlength=shape[0] if len(shape) == 2 else 1)
+    return _compressed(shape, counts, coords[-1], np.ones(len(order)))
 
 
 def random_tensors(case, *shapes):
