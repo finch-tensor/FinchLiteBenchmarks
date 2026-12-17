@@ -24,11 +24,15 @@ PLOTS = {
     "matrix_features": ("Row Lp norms (50k x 50k CSR, 1% dense)", "Norms per row"),
 }
 COLORS = {
-    "Crow's Nest": "#2563eb",
-    "Galley": "#ea580c",
-    "Scorch": "#0d9488",
-    "SparseAuto": "#9333ea",
+    "Crow's Nest": "#0072B2",
+    "Galley": "#E69F00",
+    "Scorch": "#009E73",
+    "SparseAuto": "#D55E00",
 }
+# One marker per system, so the lines differ by shape as well as by color.
+MARKERS = {"Crow's Nest": "o", "Galley": "s", "Scorch": "^", "SparseAuto": "D"}
+# Bars have no markers, so each system gets its own hatch pattern.
+HATCHES = {"Crow's Nest": "", "Galley": "", "Scorch": "", "SparseAuto": ""}
 # The stem of each system's result CSV in graph/scripts, as its runner writes it.
 RESULT_STEMS = {
     "Crow's Nest": "finch",
@@ -103,14 +107,15 @@ def draw_plot(axis, family, series, colors):
         color = colors[backend]
         if family == "matrix_features":
             positions = x - 1 + (index - (len(series) - 1) / 2) * width
-            axis.bar(positions, median, width, color=color, label=label, alpha=0.9)
+            axis.bar(positions, median, width, color=color, label=label, alpha=0.9,
+                     hatch=HATCHES.get(backend, ""))
         else:
             # The run without workspaces is dashed, with square markers, and the
             # run with them has diamonds, which show beneath other systems' circles.
             no_workspace = any(word in variant.lower() for word in ("outer", "disabled"))
-            marker = "s" if no_workspace else "D" if variant else "o"
-            axis.plot(x, median, label=label, color=color, linewidth=2, marker=marker,
-                      linestyle="--" if no_workspace else "-", markersize=5)
+            axis.plot(x, median, label=label, color=color, linewidth=2,
+                      marker=MARKERS.get(backend, "o"),
+                      linestyle="--" if no_workspace else "-", markersize=7)
 
     if family == "matrix_features":
         counts = sorted({int(point) for points in series.values() for point in points})
