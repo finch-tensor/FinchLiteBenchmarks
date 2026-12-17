@@ -1,4 +1,4 @@
-# FinchLiteBenchmarks
+# Crow's Nest Benchmarks
 
 Benchmarks for [finch-tensor](https://github.com/finch-tensor/finch-tensor):
 subgraph-matching (counting) queries on the G-CARE and Sun & Luo graphs, and
