@@ -39,7 +39,7 @@ from finchtensorbench.benchmarks.subgraph.results import DONE, read_rows  # noqa
 # The microbenchmark plots' colours (microbenchmarks/plot.py), one per system.
 # Several configs of one system (e.g. Crow's Nest with LP and DC statistics)
 # take its shades in turn, and are hatched after the first.
-COLORS = {"Crow's Nest": ("#2563eb", "#0ea5e9", "#1e3a8a"), "Galley": ("#ea580c",)}
+COLORS = {"Crow's Nest": ("#0072B2", "#56B4E9", "#004C75"), "Galley": ("#E69F00",)}
 HATCHES = ("", "///", "...", "xxx")
 MUTED = "#64748b"
 STYLE = {"font.size": 14, "axes.titlesize": 17,
