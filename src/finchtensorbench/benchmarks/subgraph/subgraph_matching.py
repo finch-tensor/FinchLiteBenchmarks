@@ -10,7 +10,11 @@ With ``--plan-only``, each query is only planned: once cold and then
 ``--runs`` times with fresh schedulers, stopping where the finished plan would
 be compiled, so no kernel is compiled or run and no count is checked.
 
-Each configuration runs in its own worker process.  Per query the worker:
+Each configuration runs in one worker process, one query at a time, so no
+two queries are ever measured at the same time.  A run expects the machine to
+itself: on a cluster, ``run_subgraph.sh`` gives each run an exclusive node, with
+Slurm spreading a dataset's queries over a job array (``--shard I/N``).
+Per query the worker:
 
 1. ``first``: runs the query once with a fresh scheduler (cold: includes any
    Julia compilation of new kernels).
@@ -23,6 +27,8 @@ Step 1 may take ``--first-timeout`` seconds and steps 2-3 together
 ``--timeout`` seconds, for every query alike (no allowance depends on where a
 query falls in a worker's queue).  A query exceeding either kills the worker; it
 is recorded as a timeout and a new worker continues with the remaining queries.
+Every row records where and under what limits it was measured (host, CPU
+model, Slurm job, shard, memory limit and timeouts).
 
 Each query's plan, as step 1 produces it, is saved under ``<csv stem>_plans``
 unless ``--no-plans`` is given.  Workers run with a fixed
@@ -42,16 +48,13 @@ import csv
 import json
 import math
 import os
-import queue
 import random
 import resource
 import statistics
 import subprocess
 import sys
 import tempfile
-import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -64,7 +67,13 @@ from finchtensorbench.benchmarks.autoschedule import (
     config_label,
     parse_config,
 )
-from finchtensorbench.benchmarks.subgraph.results import print_summary
+from finchtensorbench.benchmarks.subgraph.results import (
+    PROVENANCE_FIELDS,
+    parse_shard,
+    print_summary,
+    provenance,
+    shard_of,
+)
 
 RESULTS_DIR = Path(__file__).resolve().parents[4] / "graph" / "subgraph_matching"
 RUNNER_MODULE = "finchtensorbench.benchmarks.subgraph.subgraph_matching"
@@ -89,10 +98,10 @@ FIELDS = (
     "loop_order",
     "error",
     "plan_file",
-    "cpu",
     "worker_query",
     "hash_seed",
     "finch_revision",
+    *PROVENANCE_FIELDS,
 )
 
 
@@ -185,6 +194,8 @@ def _finch_revision() -> str:
         dist = metadata.distribution("finch-tensor")
         info = json.loads(dist.read_text("direct_url.json") or "{}")
         vcs = info.get("vcs_info", {})
+        if not vcs:  # a release from an index: the version says which
+            return dist.version
         ref = vcs.get("requested_revision", "")
         return f"{dist.version} {ref} @ {vcs.get('commit_id', '?')[:10]}".strip()
     except Exception:  # pragma: no cover - informational only
@@ -436,22 +447,22 @@ def _cgroup_oom_kills() -> int:
 
 
 class WorkerSlot:
-    """One long-lived worker process pinned to one CPU, fed queries on stdin.
+    """One long-lived worker process, fed queries on stdin.
 
     ``run(query)`` returns the worker's record, or a timeout/oom/crash record
     if the worker had to be killed or died; the next query then starts a
     fresh worker.
     """
 
-    def __init__(self, args, config_name, cpu, folder: Path):
-        self.args, self.config_name, self.cpu = args, config_name, cpu
+    def __init__(self, args, config_name, folder: Path):
+        self.args, self.config_name = args, config_name
         self.folder = folder
         self.process = None
         self.starts = 0
 
     def _start(self):
         self.starts += 1
-        tag = f"cpu{self.cpu}-{self.starts}"
+        tag = f"worker-{self.starts}"
         self.output = self.folder / f"{tag}.jsonl"
         self.output.touch()
         self.log = self.folder / f"{tag}.log"
@@ -477,13 +488,12 @@ class WorkerSlot:
             env[var] = "1"
         # Set iteration order (and so plan tie-breaking) is fixed across workers.
         env["PYTHONHASHSEED"] = str(args.hash_seed)
-        cpu, limit_gb = self.cpu, args.memory_limit_gb
+        limit_gb = args.memory_limit_gb
 
         def setup():
-            # Pin the worker to its CPU and cap its address space; allocations
-            # past the cap raise (Julia OutOfMemoryError, numpy MemoryError),
-            # which the worker records as status oom.
-            os.sched_setaffinity(0, {cpu})
+            # Cap the worker's address space; allocations past the cap raise
+            # (Julia OutOfMemoryError, numpy MemoryError), which the worker
+            # records as status oom.
             if limit_gb:
                 limit = int(limit_gb * 1024**3)
                 resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
@@ -560,7 +570,7 @@ class WorkerSlot:
                 if started is None and self.served == 0:
                     # Died before serving anything (e.g. an import error): give up.
                     raise RuntimeError(
-                        f"worker for {self.config_name} on cpu {self.cpu} failed:\n"
+                        f"worker for {self.config_name} failed:\n"
                         f"{text[-4000:]}"
                     )
                 tail = text[-500:].replace("\n", " | ")
@@ -590,25 +600,17 @@ class WorkerSlot:
 
 
 def run_config(args, config_name, queries, writer, csv_file):
-    """Run every query under one config on ``args.jobs`` pinned workers."""
-    pending: queue.Queue = queue.Queue()
-    for query in queries:
-        pending.put(query)
+    """Run every query under one config, one at a time, on one worker."""
     rows: list[dict] = []
-    lock = threading.Lock()
-
-    def drain(cpu, folder):
-        slot = WorkerSlot(args, config_name, cpu, folder)
+    with tempfile.TemporaryDirectory(prefix="subgraph-worker-") as folder:
+        slot = WorkerSlot(args, config_name, Path(folder))
         try:
-            while True:
-                try:
-                    query = pending.get_nowait()
-                except queue.Empty:
-                    return
+            for query in queries:
                 record = slot.run(query)
                 row = {"dataset": args.dataset, "config": config_name,
                        "query": query.name, "family": query.family,
-                       "ground_truth": query.ground_truth, **record, "cpu": cpu}  # fmt: skip
+                       "ground_truth": query.ground_truth, **record,
+                       **args.provenance}  # fmt: skip
                 status = record["status"]
                 if args.plan_dir:
                     path = plan_path(args.plan_dir, config_name, query.name)
@@ -632,20 +634,12 @@ def run_config(args, config_name, queries, writer, csv_file):
                               f"  loops {row['loop_order']}")  # fmt: skip
                 else:
                     detail = row.get("error", "")
-                with lock:
-                    rows.append(row)
-                    writer.writerow(row)
-                    csv_file.flush()
-                    print(f"  {status:7} {query.name:22} {detail}", flush=True)
+                rows.append(row)
+                writer.writerow(row)
+                csv_file.flush()
+                print(f"  {status:7} {query.name:22} {detail}", flush=True)
         finally:
             slot.close()
-
-    cpus = args.cpus[: args.jobs]
-    with tempfile.TemporaryDirectory(prefix="subgraph-workers-") as folder:
-        with ThreadPoolExecutor(len(cpus)) as pool:
-            futures = [pool.submit(drain, cpu, Path(folder)) for cpu in cpus]
-            for future in futures:
-                future.result()
     return rows
 
 
@@ -664,6 +658,12 @@ def main(argv=None):
         "--sample", type=int, help="run a random sample of this many of the queries"
     )
     parser.add_argument("--sample-seed", type=int, default=0)
+    parser.add_argument(
+        "--shard", type=parse_shard, metavar="I/N",
+        help="run only shard I (0-based) of N: every Nth query from the Ith, "
+        "after --families and --sample",
+    )  # fmt: skip
+    parser.add_argument("--limit", type=int, help="only the first N queries")
     parser.add_argument("--runs", type=int, default=5, help="timed cached executions")
     parser.add_argument(
         "--plan-only",
@@ -693,28 +693,23 @@ def main(argv=None):
         "--memory-limit-gb",
         type=float,
         default=16.0,
-        help="address-space limit per worker process (0 disables)",
+        help="address-space limit of the worker process (0 disables)",
     )
     parser.add_argument(
         "--memory-fraction",
         type=float,
         default=0.75,
-        help="cap all workers together at this fraction of RAM, lowering the "
-        "per-worker limit if needed",
+        help="lower the worker's limit to this fraction of RAM if needed",
     )
     parser.add_argument("--data-dir", type=Path, default=None)
     parser.add_argument("--output-dir", type=Path, default=RESULTS_DIR)
     parser.add_argument(
+        "--output", type=Path,
+        help="the CSV to write (default: <output-dir>/<dataset>_<time>.csv); "
+        "plans go in <its stem>_plans",
+    )  # fmt: skip
+    parser.add_argument(
         "--no-plans", action="store_true", help="don't save each query's plan"
-    )
-    parser.add_argument(
-        "--jobs", type=int, default=1, help="worker processes per config, one per CPU"
-    )
-    parser.add_argument(
-        "--cpus",
-        type=int,
-        nargs="+",
-        help="CPUs to pin workers to (default: one per physical core, fastest first)",
     )
     parser.add_argument("--worker-output", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--plan-dir", type=Path, help=argparse.SUPPRESS)
@@ -726,26 +721,9 @@ def main(argv=None):
     if args.first_timeout is None:
         args.first_timeout = args.timeout
     args.cgroup_oom_kills = _cgroup_oom_kills()
-    if args.cpus is None:
-        # One logical CPU per physical core (so two workers never share a
-        # core's hardware threads), or every allowed CPU if the topology is
-        # unreadable.
-        allowed = sorted(os.sched_getaffinity(0))
-        cores: dict[tuple[str, str], int] = {}
-        try:
-            for cpu in allowed:
-                base = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
-                key = ((base / "physical_package_id").read_text().strip(),
-                       (base / "core_id").read_text().strip())  # fmt: skip
-                cores.setdefault(key, cpu)
-            args.cpus = sorted(cores.values())
-        except OSError:
-            args.cpus = allowed
-    if args.jobs < 1 or args.jobs > len(args.cpus):
-        parser.error(f"--jobs must be between 1 and the {len(args.cpus)} CPUs given")
-    # Keep all workers together within a share of RAM, so that a query which
-    # runs out of memory fails alone instead of the kernel's OOM killer
-    # taking down other processes.
+    # Keep the worker within a share of RAM, so that a query which runs out
+    # of memory fails alone instead of the kernel's OOM killer taking down
+    # other processes.
     total_gb = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1024**3
     budget_gb = args.memory_fraction * total_gb
     # The memory cap of the cgroup this run is in (e.g. systemd-run -p MemoryMax).
@@ -759,13 +737,12 @@ def main(argv=None):
         # workers' limits within it, so that a query that needs too much fails
         # alone (status oom) instead of the cgroup OOM killer picking a victim.
         budget_gb = 0.95 * cap_gb
-    if args.memory_limit_gb and args.jobs * args.memory_limit_gb > budget_gb:
-        limit = math.floor(10 * budget_gb / args.jobs) / 10
+    if args.memory_limit_gb and args.memory_limit_gb > budget_gb:
+        limit = math.floor(10 * budget_gb) / 10
         print(
-            f"note: {args.jobs} workers x {args.memory_limit_gb:g} GB would exceed "
-            f"the {budget_gb:.0f} GB budget (min of {args.memory_fraction:.0%} of "
-            f"{total_gb:.0f} GB RAM and this run's memory cap); limiting each "
-            f"worker to {limit:g} GB"
+            f"note: {args.memory_limit_gb:g} GB would exceed the {budget_gb:.0f} GB "
+            f"budget (min of {args.memory_fraction:.0%} of {total_gb:.0f} GB RAM and "
+            f"this run's memory cap); limiting the worker to {limit:g} GB"
         )
         args.memory_limit_gb = limit
 
@@ -778,21 +755,26 @@ def main(argv=None):
         # Same sample for every config; reproducible from --sample-seed.
         picked = random.Random(args.sample_seed).sample(range(len(queries)), args.sample)
         queries = [queries[i] for i in sorted(picked)]
+    queries = shard_of(queries, args.shard)
+    if args.limit is not None:
+        queries = queries[: args.limit]
+    args.provenance = provenance(args)
     print(
         f"{args.dataset}: {graph.num_vertices} vertices, "
         f"{sum(len(r) for r, _ in graph.matrices.values())} edges, "
         f"{len(queries)} queries"
         + (f" (sample, seed {args.sample_seed})" if args.sample is not None else "")
-        + f", configs {config_names}, "
-        f"{args.jobs} worker(s) on cpus {args.cpus[: args.jobs]}"
+        + (f" (shard {args.provenance['shard']})" if args.shard else "")
+        + f", configs {config_names}, on {args.provenance['host']} "
+        f"({args.provenance['cpu_model']})"
     )
 
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    path = args.output_dir / f"{args.dataset}_{stamp}.csv"
-    args.plan_dir = (
-        None if args.no_plans else args.output_dir / f"{args.dataset}_{stamp}_plans"
-    )
+    if args.output is None:
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        args.output = args.output_dir / f"{args.dataset}_{stamp}.csv"
+    path = args.output
+    path.parent.mkdir(parents=True, exist_ok=True)
+    args.plan_dir = None if args.no_plans else path.with_name(f"{path.stem}_plans")
     print(f"finch-tensor {_finch_revision()}")
     rows = []
     with path.open("w", newline="", encoding="utf-8") as csv_file:
