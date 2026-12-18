@@ -48,8 +48,9 @@ Every count is checked against the ground truth (`gt`).
   query families. The G-CARE graphs (`human`, `aids`, ...) come from the
   G-CARE archives on Google Drive.
 - **Configs** are presets from `src/finchtensorbench/benchmarks/autoschedule.py`
-  (`default`, `galley`, `galley-cost`, `galley-lp`, `galley-sampling`), or
-  `logic/loop/formatter/stats`.
+  (`default`, `galley`, `galley-cost`, `galley-lp`, `galley-cost-lp`,
+  `galley-sampling`), or `logic/loop/formatter/stats`. The paper's
+  subgraph-matching results use `galley-cost-lp`.
 - **Results**: a CSV and each query's plan go in `graph/subgraph_matching/`
   (`--output-dir` to change it).
 - **Parallel runs**: `--jobs N` runs N workers, each pinned to its own core

@@ -25,7 +25,11 @@ Benchmark harness: this repo, branch `kbd/subgraph-matching-extended`, at
 
 Figures: `dblp_youtube_84add51c_lp_galleyjl_{paired,capped}_boxplot.{pdf,png}`.
 
-- **Crow's Nest** used finch-tensor `84add51c` with LP statistics. Result files:
+- **Crow's Nest** used finch-tensor `84add51c` with the scheduler config
+  `galley-bfs/bfs/cost/lp/ws`: Galley's BFS logic and loop orderers, formats
+  chosen by the protocol cost model, LP statistics and workspaces. It is now the
+  `galley-cost-lp` preset in `autoschedule.py`, and the default config of
+  `run_subgraph.sh`. Result files:
   - `dblp_20261112_153423.csv`
   - `youtube_20261112_154956_merged_retry450.csv`, which merges in the 450 s
     reruns of the timeouts from `youtube_retry450_20261112_232352.csv`
