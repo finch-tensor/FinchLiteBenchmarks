@@ -7,8 +7,8 @@
 #
 # Options (default in brackets):
 #   -d "A B"   datasets to run [human]
-#   -c "A B"   finch scheduler configs ["default galley"]
-#   -j N       parallel workers per run [1]
+#   -c "A B"   finch scheduler configs [galley-cost-lp, the paper's config]
+#   -j N       parallel workers per run [4]
 #   -m GB      memory cap per worker process, 0 to disable [16]
 #   -g         also run Galley.jl
 #   -a "ARGS"  extra arguments for galley_jl_subgraph, e.g. "--timeout 300"
@@ -23,7 +23,7 @@
 set -euo pipefail
 
 datasets=human
-configs="galley-cost galley-lp"
+configs="galley-cost-lp"
 jobs=4
 memory_gb=16
 galley_jl=0
