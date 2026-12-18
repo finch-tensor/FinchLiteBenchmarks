@@ -18,8 +18,9 @@ cd FinchLiteBenchmarks
 pixi install
 ```
 
-`pixi.lock` pins every package, including the finch-tensor commit, so all
-machines get the same environment. Julia is installed into the environment by
+`pixi.lock` pins every package, including finch-tensor (0.8.1) and
+galley-jl-python (0.3.0), both released versions from PyPI, so all machines
+get the same environment. Julia is installed into the environment by
 juliacall the first time finch runs, with its packages in `.pixi/julia-depot`;
 nothing needs to be on your `PATH`.
 
@@ -52,16 +53,41 @@ Every count is checked against the ground truth (`gt`).
   `logic/loop/formatter/stats`.
 - **Results**: a CSV and each query's plan go in `graph/subgraph_matching/`
   (`--output-dir` to change it).
-- **Parallel runs**: `--jobs N` runs N workers, each pinned to its own core
-  (`--cpus` to choose them) and capped at `--memory-limit-gb`. Queries that
-  exceed `--timeout` are recorded as timeouts. Pinning uses
-  `os.sched_setaffinity`, so the runner currently works on Linux only.
+- **One query at a time**: the runner measures one query at a time, capped at
+  `--memory-limit-gb`; queries that exceed `--timeout` are recorded as
+  timeouts. It expects the machine to itself, so don't run anything else
+  beside it, including another run. Each row records the host, CPU model,
+  Slurm job, shard and limits it ran with. The runner works on Linux only.
+- **Shards**: `--shard I/N` runs every Nth query from the Ith, so N runs on
+  separate machines cover a dataset between them.
 
-`run_subgraph.sh` runs several datasets and configs and plots them:
+### On a Slurm cluster
+
+`run_subgraph.sh` (on a login node) submits the benchmark as a Slurm job array
+in which every task has a whole node to itself (`--exclusive`, `--mem=0`).
+Each task runs one shard of one dataset, Crow's Nest and then (with `-g`)
+Galley.jl on the same queries and node:
 
 ```bash
-src/finchtensorbench/benchmarks/subgraph/run_subgraph.sh -d "dblp youtube" -c galley -j 4
+JULIA="julia +1.11" src/finchtensorbench/benchmarks/subgraph/run_subgraph.sh \
+    -d "dblp youtube" -c galley-lp -g -n 12 \
+    -s "--account=ACCOUNT --qos=QOS --constraint=NODE_FEATURE"
 ```
+
+- `-s` passes sbatch options to every job. Use `--constraint` so every task
+  gets the same type of node; the merge flags rows from different CPU models.
+- `-n` is the number of tasks per dataset; the number of queries gives one
+  query per task. `-t` is each task's time limit (default 8 hours).
+- `-r`, `-T` and `-m` set the timed runs, the per-query time limit and the
+  memory limit, the same for both systems (default 5 runs, 600 s, 16 GB).
+- A setup job installs Julia, Finch.jl and Galley.jl and downloads the data
+  before the array starts. A merge job runs after it, merges the shards into
+  `<dataset>.csv` and `<dataset>_galleyjl.csv`, compares the systems and plots
+  them. It fails if any shard is missing or was cut short, for example by the
+  time limit.
+- Everything goes in `graph/subgraph_matching/run_<time>/`: `run_info.txt`
+  (harness commit, finch version, sbatch options), `config.sh`, `slurm/` (job
+  logs) and `shards/` (each task's CSVs, plans and logs).
 
 ### Comparing with Galley.jl
 
@@ -77,9 +103,9 @@ pixi run python -m finchtensorbench.benchmarks.subgraph.compare_subgraph \
     graph/subgraph_matching/*.csv --baseline galley.jl
 ```
 
-The first run installs and precompiles Galley.jl. `run_subgraph.sh -g` runs
-it after finch and compares the two; pass the Julia command through `JULIA`,
-e.g. `JULIA="julia +1.11"`.
+The first run installs and precompiles Galley.jl. On a cluster,
+`run_subgraph.sh -g` runs it on the same nodes as finch and compares the two;
+pass the Julia command through `JULIA`, e.g. `JULIA="julia +1.11"`.
 
 ## Microbenchmarks
 
@@ -99,9 +125,12 @@ the results; `THREADS=N` sets the thread count (default 1).
 ## Development
 
 - Tests: `pixi run -e test test`.
-- To benchmark another finch-tensor revision, change its `branch` in
-  `[tool.pixi.pypi-dependencies]` in `pyproject.toml`, then run
-  `pixi update finch-tensor` and commit `pixi.lock`. To run a local checkout
+- To benchmark another finch-tensor release, change its `version` in
+  `[tool.pixi.pypi-dependencies]` (and in `[project].dependencies`) in
+  `pyproject.toml`, then run `pixi update finch-tensor` and commit `pixi.lock`.
+  For an unreleased revision, use
+  `{ git = "https://github.com/finch-tensor/finch-tensor.git", rev = "<commit>", extras = ["julia"] }`
+  instead, so the lock records the exact commit. To run a local checkout
   instead of the installed copy, set `PYTHONPATH` inside the environment,
   since pixi's activation resets it to `src`:
   `pixi run env PYTHONPATH=src:/path/to/finch-tensor/src python -m ...`.

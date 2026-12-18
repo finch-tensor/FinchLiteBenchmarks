@@ -27,6 +27,7 @@ of both comparisons, and counted as ``missing``.
 from __future__ import annotations
 
 import argparse
+import csv
 import math
 import random
 import re
